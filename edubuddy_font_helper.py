@@ -288,6 +288,9 @@ class EduBuddyFontHelperApp(ttk.Frame):
     def apply_filter(self) -> None:
         needle = normalize_family(self.search_var.get())
         self.visible_fonts = [font for font in self.fonts if not needle or needle in normalize_family(" ".join((font.family, font.original_style, font.full_name, font.path.name)))]
+        self.selected = None
+        self.export_button.configure(state="disabled")
+        self.details_var.set("Select an installed font to view its internal metadata.")
         self.tree.delete(*self.tree.get_children())
         for index, font in enumerate(self.visible_fonts):
             self.tree.insert("", "end", iid=str(index), values=(font.family, font.original_style, font.full_name, font.path.name, font.location, self.match_label(font)))
@@ -318,9 +321,10 @@ class EduBuddyFontHelperApp(ttk.Frame):
             return
         exact = [font for font in self.fonts if normalize_family(font.family) == family and font.edubuddy_style == style]
         family_matches = [font for font in self.fonts if normalize_family(font.family) == family]
-        self.apply_filter()
+        # Always display the family that was checked.  This prevents stale search
+        # results (for example, Mangal) from being shown beside a Monotype Corsiva result.
+        self.search_var.set(self.family_var.get().strip())
         if exact:
-            self.search_var.set(self.family_var.get())
             self.selected = exact[0]
             self.show_details(exact[0], f"✓ Exact installed EduBuddy match found: {exact[0].family} / {style}")
             messagebox.showinfo("Exact installed font found", f"{exact[0].family} / {style}\n\nSource:\n{exact[0].path}\n\nOriginal font style: {exact[0].original_style}")
