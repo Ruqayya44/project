@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    from fontTools.ttLib import TTFont, TTLibError
+    from fontTools.ttLib import TTCollection, TTFont, TTLibError
 except ImportError as exc:  # Clear startup help instead of a traceback.
     raise SystemExit("fontTools is required. Run: pip install -r requirements.txt") from exc
 
@@ -63,6 +63,7 @@ class FontMetadata:
     postscript_name: str
     version: str
     path: Path
+    collection_index: Optional[int] = None
 
     @property
     def location(self) -> str:
@@ -70,7 +71,7 @@ class FontMetadata:
 
 
 class FontMetadataReader:
-    """Reads OpenType name-table metadata; never uses the physical filename as identity."""
+    """Reads OpenType metadata, including every face in a TrueType collection."""
 
     NAME_IDS = {"family": (16, 1), "style": (17, 2), "full": (4,), "postscript": (6,), "version": (5,)}
 
@@ -92,23 +93,37 @@ class FontMetadataReader:
                     continue
         return ""
 
+    def _metadata(self, font: TTFont, path: Path, collection_index: Optional[int] = None) -> FontMetadata:
+        family = self._name(font, self.NAME_IDS["family"])
+        style = self._name(font, self.NAME_IDS["style"]) or "Regular"
+        full_name = self._name(font, self.NAME_IDS["full"]) or family
+        if not family:
+            raise ValueError("the OpenType name table does not contain a font family")
+        return FontMetadata(
+            family=family,
+            original_style=style,
+            edubuddy_style=normalize_style(style),
+            full_name=full_name,
+            postscript_name=self._name(font, self.NAME_IDS["postscript"]),
+            version=self._name(font, self.NAME_IDS["version"]),
+            path=path,
+            collection_index=collection_index,
+        )
+
     def read(self, path: Path) -> FontMetadata:
+        """Read a standalone font, or the first face of a collection."""
+        return self.read_all(path)[0]
+
+    def read_all(self, path: Path) -> list[FontMetadata]:
+        if path.suffix.casefold() == ".ttc":
+            collection = TTCollection(str(path), lazy=True)
+            try:
+                return [self._metadata(font, path, index) for index, font in enumerate(collection.fonts)]
+            finally:
+                collection.close()
         font = TTFont(str(path), lazy=True)
         try:
-            family = self._name(font, self.NAME_IDS["family"])
-            style = self._name(font, self.NAME_IDS["style"]) or "Regular"
-            full_name = self._name(font, self.NAME_IDS["full"]) or family
-            if not family:
-                raise ValueError("the OpenType name table does not contain a font family")
-            return FontMetadata(
-                family=family,
-                original_style=style,
-                edubuddy_style=normalize_style(style),
-                full_name=full_name,
-                postscript_name=self._name(font, self.NAME_IDS["postscript"]),
-                version=self._name(font, self.NAME_IDS["version"]),
-                path=path,
-            )
+            return [self._metadata(font, path)]
         finally:
             font.close()
 
@@ -129,7 +144,7 @@ class FontScanner:
             if not folder.is_dir():
                 continue
             try:
-                candidates = list(folder.glob("*.ttf")) + list(folder.glob("*.otf"))
+                candidates = list(folder.glob("*.ttf")) + list(folder.glob("*.otf")) + list(folder.glob("*.ttc"))
             except OSError as exc:
                 report_error(f"Cannot read {folder}: {exc}")
                 continue
@@ -139,12 +154,12 @@ class FontScanner:
                     continue
                 seen.add(resolved)
                 try:
-                    fonts.append(self.reader.read(path))
+                    fonts.extend(self.reader.read_all(path))
                 except (OSError, TTLibError, ValueError) as exc:
                     report_error(f"Skipped {path.name}: {exc}")
                 except Exception as exc:
                     report_error(f"Skipped {path.name}: unexpected error ({exc})")
-        return sorted(fonts, key=lambda item: (normalize_family(item.family), STYLE_KEYS[item.edubuddy_style], item.full_name.casefold()))
+        return sorted(fonts, key=lambda item: (normalize_family(item.family), STYLE_KEYS[item.edubuddy_style], item.full_name.casefold(), item.collection_index or 0))
 
 
 class FontExporter:
@@ -291,7 +306,8 @@ class EduBuddyFontHelperApp(ttk.Frame):
         except OSError:
             digest = "Unavailable"
         prefix = f"{heading}\n" if heading else ""
-        self.details_var.set(prefix + f"Family: {font.family}\nOriginal Style: {font.original_style}\nEduBuddy Style: {font.edubuddy_style}\nFull Name: {font.full_name}\nPostScript Name: {font.postscript_name or 'Unavailable'}\nVersion: {font.version or 'Unavailable'}\nFile: {font.path}\nSHA-256: {digest}")
+        face = f"\nCollection face: {font.collection_index + 1}" if font.collection_index is not None else ""
+        self.details_var.set(prefix + f"Family: {font.family}\nOriginal Style: {font.original_style}\nEduBuddy Style: {font.edubuddy_style}\nFull Name: {font.full_name}\nPostScript Name: {font.postscript_name or 'Unavailable'}\nVersion: {font.version or 'Unavailable'}\nFile: {font.path}{face}\nSHA-256: {digest}")
         self.export_button.configure(state="normal")
 
     def find_exact_match(self) -> None:
@@ -326,13 +342,13 @@ class EduBuddyFontHelperApp(ttk.Frame):
         messagebox.showinfo("EduBuddy font export", f"{message}\n\nFamily: {self.selected.family}\nStyle: {self.selected.edubuddy_style}\n\nSaved to:\n{saved}\n\nYou can now select this file in:\nEduBuddy → Missing Font → Choose Font")
 
     def inspect_font_file(self) -> None:
-        selected = filedialog.askopenfilename(title="Inspect font file", filetypes=[("Font files", "*.ttf *.otf"), ("TrueType fonts", "*.ttf"), ("OpenType fonts", "*.otf")])
+        selected = filedialog.askopenfilename(title="Inspect font file", filetypes=[("Font files", "*.ttf *.otf *.ttc"), ("TrueType fonts", "*.ttf"), ("OpenType fonts", "*.otf"), ("TrueType collections", "*.ttc")])
         if not selected:
             return
         try:
             font = FontMetadataReader().read(Path(selected))
         except (OSError, TTLibError, ValueError) as exc:
-            messagebox.showerror("Cannot inspect font", f"This file is not a readable TTF or OTF font.\n\n{exc}")
+            messagebox.showerror("Cannot inspect font", f"This file is not a readable TTF, OTF, or TTC font.\n\n{exc}")
             return
         required = normalize_family(self.family_var.get())
         same = bool(required) and required == normalize_family(font.family) and self.style_var.get() == font.edubuddy_style
